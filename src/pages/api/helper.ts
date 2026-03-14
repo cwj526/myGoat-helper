@@ -7,7 +7,7 @@ import {
   requestFaucet,
   trackTransaction,
 } from '../../lib/goat';
-import { executeRealX402Payment } from '../../lib/x402';
+import { getX402ClientConfig } from '../../lib/x402';
 
 const demoResponses = {
   balance: {
@@ -165,7 +165,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           return res.status(200).json(demoResponses.agents);
         }
       case 'x402':
-        return res.status(200).json(await executeRealX402Payment(req, payload));
+        return res.status(200).json({
+          ...demoResponses.x402,
+          mode: 'metamask-client-payment',
+          config: getX402ClientConfig(payload?.network),
+        });
       default:
         return res.status(400).json({ error: 'Unknown intent' });
     }

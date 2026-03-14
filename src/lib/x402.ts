@@ -1,18 +1,5 @@
 import { randomUUID } from 'crypto';
-import { JsonRpcProvider, Wallet, formatUnits, parseUnits, verifyTypedData } from 'ethers';
-import type { NextApiRequest } from 'next';
-import { ActionProvider } from '@goatnetwork/agentkit/providers';
-import { ExecutionRuntime, PolicyEngine } from '@goatnetwork/agentkit/core';
-import {
-  EvmPayerWalletAdapter,
-  HttpMerchantGatewayAdapter,
-  cancelPaymentAction,
-  createPaymentAction,
-  paymentStatusAction,
-  submitSignatureAction,
-  transferPaymentAction,
-} from '@goatnetwork/agentkit/plugins';
-
+import { formatUnits, parseUnits, verifyTypedData } from 'ethers';
 export type X402Network = 'goat-mainnet' | 'goat-testnet';
 
 type MerchantOrderStatus = 'created' | 'authorized' | 'settled' | 'failed' | 'expired' | 'cancelled';
@@ -77,21 +64,6 @@ export function getReceiverAddress() {
     throw new Error('Missing X402_RECEIVER_ADDRESS env var.');
   }
   return address;
-}
-
-function getSigner(network: X402Network) {
-  const privateKey = process.env.PRIVATE_KEY;
-  if (!privateKey) {
-    throw new Error('Missing PRIVATE_KEY env var for x402 payment.');
-  }
-  const provider = new JsonRpcProvider(NETWORK_CONFIG[network].rpcUrl);
-  return new Wallet(privateKey, provider);
-}
-
-function getBaseUrl(req: NextApiRequest) {
-  const proto = String(req.headers['x-forwarded-proto'] || 'http');
-  const host = String(req.headers.host);
-  return `${proto}://${host}`;
 }
 
 export function createMerchantOrder(input: {
@@ -210,130 +182,6 @@ export function settleMerchantOrder(paymentId: string, txHash: string) {
   return order;
 }
 
-function createRuntime(baseUrl: string, network: X402Network) {
-  const merchant = new HttpMerchantGatewayAdapter(baseUrl);
-  const payer = new EvmPayerWalletAdapter(getSigner(network));
-  const provider = new ActionProvider();
-
-  provider.register(createPaymentAction(merchant));
-  provider.register(submitSignatureAction(merchant, payer));
-  provider.register(paymentStatusAction(merchant));
-  provider.register(transferPaymentAction(payer));
-  provider.register(cancelPaymentAction(merchant));
-
-  const runtime = new ExecutionRuntime(
-    new PolicyEngine({
-      allowedNetworks: [network],
-      maxRiskWithoutConfirm: 'high',
-      writeEnabled: true,
-    }),
-    {
-      maxRetries: 1,
-      retryDelayMs: 200,
-    },
-  );
-
-  return { provider, runtime };
-}
-
-async function runX402Action<T>(baseUrl: string, network: X402Network, actionName: string, input: Record<string, unknown>) {
-  const { provider, runtime } = createRuntime(baseUrl, network);
-  const action = provider.get(actionName);
-
-  const result = await runtime.run(
-    action,
-    {
-      traceId: `${actionName}-${Date.now()}`,
-      network,
-      now: Date.now(),
-      caller: 'myGoat-helper',
-    },
-    input,
-    { confirmed: true },
-  );
-
-  if (!result.ok) {
-    throw new Error(typeof result.error === 'string' ? result.error : String(result.error));
-  }
-
-  return result.output as T;
-}
-
-export async function executeRealX402Payment(req: NextApiRequest, payload?: { amount?: string; serviceName?: string; network?: X402Network }) {
-  const network = payload?.network || getDefaultNetwork();
-  const signer = getSigner(network);
-  const payerAddress = await signer.getAddress();
-  const baseUrl = getBaseUrl(req);
-
-  const created = await runX402Action<{ paymentId: string; status: 'created'; calldataSignRequest: MerchantOrder['calldataSignRequest'] }>(
-    baseUrl,
-    network,
-    'goat.x402.payment.create',
-    {
-      to: getReceiverAddress(),
-      asset: getDefaultTokenSymbol(),
-      amount: payload?.amount || '0.25',
-      fromAddress: payerAddress,
-      callbackCalldata: payload?.serviceName || 'GOAT Daily Concierge Pro',
-    },
-  );
-
-  const authorized = await runX402Action<{ paymentId: string; status: 'authorized' | 'failed' }>(
-    baseUrl,
-    network,
-    'goat.x402.payment.submitSignature',
-    {
-      paymentId: created.paymentId,
-      calldataSignRequest: created.calldataSignRequest,
-    },
-  );
-
-  if (authorized.status !== 'authorized') {
-    throw new Error('x402 authorization failed.');
-  }
-
-  const order = getMerchantOrder(created.paymentId);
-  if (!order) {
-    throw new Error('Created order disappeared.');
-  }
-
-  const transfer = await runX402Action<{ txHash: string }>(
-    baseUrl,
-    network,
-    'goat.x402.payment.transfer',
-    {
-      tokenAddress: order.tokenAddress,
-      to: order.receiverAddress,
-      amount: order.amountAtomic,
-    },
-  );
-
-  const settled = settleMerchantOrder(created.paymentId, transfer.txHash);
-  const status = await runX402Action<{ paymentId: string; status: string }>(
-    baseUrl,
-    network,
-    'goat.x402.payment.status',
-    { paymentId: created.paymentId },
-  );
-
-  return {
-    paymentId: created.paymentId,
-    status: status.status,
-    network,
-    payerAddress,
-    receiverAddress: settled.receiverAddress,
-    asset: settled.asset,
-    amount: settled.amountDisplay,
-    amountAtomic: settled.amountAtomic,
-    txHash: transfer.txHash,
-    explorerUrl: `${NETWORK_CONFIG[network].explorer}/tx/${transfer.txHash}`,
-    signaturePreview: settled.signature ? `${settled.signature.slice(0, 12)}...${settled.signature.slice(-8)}` : null,
-    serviceName: settled.serviceName,
-    paidAt: settled.updatedAt,
-    rawOrder: settled,
-  };
-}
-
 export function getX402Status(paymentId: string) {
   const order = getMerchantOrder(paymentId);
   if (!order) {
@@ -373,5 +221,19 @@ export function getX402AmountHint(amount?: string) {
   return {
     raw: parsed.toString(),
     display: formatUnits(parsed, getTokenDecimals()),
+  };
+}
+
+export function getX402ClientConfig(network?: X402Network) {
+  const active = network || getDefaultNetwork();
+  return {
+    network: active,
+    chainId: NETWORK_CONFIG[active].chainId,
+    rpcUrl: NETWORK_CONFIG[active].rpcUrl,
+    explorer: NETWORK_CONFIG[active].explorer,
+    receiverAddress: getReceiverAddress(),
+    tokenAddress: getDefaultTokenAddress(),
+    asset: getDefaultTokenSymbol(),
+    decimals: getTokenDecimals(),
   };
 }

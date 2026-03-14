@@ -1,4 +1,5 @@
 import React, { FormEvent, useState } from 'react';
+import { BrowserProvider, Contract, parseUnits } from 'ethers';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -13,6 +14,13 @@ type ApiState<T> = {
 };
 
 const initialState = { loading: false, error: null, data: null };
+const ERC20_TRANSFER_ABI = ['function transfer(address to, uint256 value) returns (bool)'];
+
+declare global {
+  interface Window {
+    ethereum?: any;
+  }
+}
 
 async function callHelper<T>(intent: string, payload: Record<string, unknown>) {
   const response = await fetch('/api/helper', {
@@ -26,6 +34,19 @@ async function callHelper<T>(intent: string, payload: Record<string, unknown>) {
     throw new Error(data.error || 'Request failed');
   }
 
+  return data as T;
+}
+
+async function postJson<T>(url: string, payload: Record<string, unknown>) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error || 'Request failed');
+  }
   return data as T;
 }
 
@@ -73,6 +94,9 @@ export default function Home() {
   const [agentQuery, setAgentQuery] = useState('');
   const [agentState, setAgentState] = useState<ApiState<any>>(initialState);
   const [x402State, setX402State] = useState<ApiState<any>>(initialState);
+  const [x402Wallet, setX402Wallet] = useState<string>('');
+  const [x402Amount, setX402Amount] = useState('0.25');
+  const [x402Network, setX402Network] = useState<Network>('goat-testnet');
 
   const onBalance = async (event: FormEvent) => {
     event.preventDefault();
@@ -150,7 +174,106 @@ export default function Home() {
   const onX402Demo = async () => {
     setX402State({ loading: true, error: null, data: null });
     try {
-      const data = await callHelper('x402', {});
+      if (!window.ethereum) {
+        throw new Error('MetaMask not found.');
+      }
+
+      const chainConfig = x402Network === 'goat-mainnet'
+        ? {
+            chainId: '0x929',
+            chainName: 'GOAT Network',
+            rpcUrls: ['https://rpc.goat.network'],
+            blockExplorerUrls: ['https://explorer.goat.network'],
+            nativeCurrency: { name: 'BTC', symbol: 'BTC', decimals: 18 },
+          }
+        : {
+            chainId: '0xBEB0',
+            chainName: 'GOAT Testnet3',
+            rpcUrls: ['https://rpc.testnet3.goat.network'],
+            blockExplorerUrls: ['https://explorer.testnet3.goat.network'],
+            nativeCurrency: { name: 'BTC', symbol: 'BTC', decimals: 18 },
+          };
+
+      const provider = new BrowserProvider(window.ethereum);
+      try {
+        await window.ethereum.request({
+          method: 'wallet_switchEthereumChain',
+          params: [{ chainId: chainConfig.chainId }],
+        });
+      } catch (error: any) {
+        if (error?.code === 4902) {
+          await window.ethereum.request({
+            method: 'wallet_addEthereumChain',
+            params: [chainConfig],
+          });
+        } else {
+          throw error;
+        }
+      }
+
+      const signer = await provider.getSigner();
+      const payerAddress = await signer.getAddress();
+      setX402Wallet(payerAddress);
+
+      const created = await postJson<{
+        paymentId: string;
+        payToAddress: string;
+        tokenAddress: string;
+        calldataSignRequest: {
+          domain: Record<string, unknown>;
+          types: Record<string, Array<{ name: string; type: string }>>;
+          message: Record<string, unknown>;
+        };
+        raw: { amountDisplay: string; amountAtomic: string; serviceName: string; network: Network };
+      }>('/api/x402/create-order', {
+        fromAddress: payerAddress,
+        amount: x402Amount,
+        network: x402Network,
+        callbackCalldata: 'GOAT Daily Concierge Pro',
+      });
+
+      const signature = await signer.signTypedData(
+        created.calldataSignRequest.domain,
+        created.calldataSignRequest.types as any,
+        created.calldataSignRequest.message,
+      );
+
+      const authorized = await postJson<{ paymentId: string; status: string }>('/api/x402/submit-signature', {
+        paymentId: created.paymentId,
+        signature,
+      });
+
+      if (authorized.status !== 'authorized') {
+        throw new Error('Payment authorization failed.');
+      }
+
+      const token = new Contract(created.tokenAddress, ERC20_TRANSFER_ABI, signer);
+      const tx = await token.transfer(created.payToAddress, BigInt(created.raw.amountAtomic));
+      const receipt = await tx.wait();
+
+      const settled = await postJson<{
+        paymentId: string;
+        status: string;
+        txHash: string;
+        explorerUrl: string;
+      }>('/api/x402/confirm-settlement', {
+        paymentId: created.paymentId,
+        txHash: receipt?.hash ?? tx.hash,
+      });
+
+      const data = {
+        paymentId: created.paymentId,
+        status: settled.status,
+        wallet: payerAddress,
+        amount: created.raw.amountDisplay,
+        asset: 'USDC',
+        network: created.raw.network,
+        receiver: created.payToAddress,
+        txHash: settled.txHash,
+        explorerUrl: settled.explorerUrl,
+        signaturePreview: `${signature.slice(0, 12)}...${signature.slice(-8)}`,
+        serviceName: created.raw.serviceName,
+      };
       setX402State({ loading: false, error: null, data });
     } catch (error) {
       setX402State({ loading: false, error: (error as Error).message, data: null });
@@ -233,20 +356,31 @@ export default function Home() {
           <Card className="border-cyan-200/10 bg-black/30 shadow-xl shadow-black/20">
             <CardHeader>
               <CardTitle>x402 付费服务卡片</CardTitle>
-              <CardDescription>模拟“高级报价 + 风险解释 + 最优路径建议”的付费调用。</CardDescription>
+              <CardDescription>现在改成前端 MetaMask 真签名、真钱包发起 ERC20 支付。</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
                 <p className="text-xs uppercase tracking-[0.2em] text-stone-500">Merchant</p>
                 <p className="mt-2 text-lg font-medium text-white">GOAT Daily Concierge</p>
                 <p className="mt-2 text-sm text-stone-300">解锁专业版路径报价、滑点建议和交易后跟踪。</p>
-                <div className="mt-4 flex items-center justify-between text-sm text-stone-300">
-                  <span>Price</span>
-                  <span className="font-medium text-lime-200">0.25 USDC</span>
+                <div className="mt-4 grid gap-3">
+                  <Input value={x402Amount} onChange={(e) => setX402Amount(e.target.value)} placeholder="支付金额，默认 0.25" />
+                  <div className="flex gap-3">
+                    <Button type="button" variant={x402Network === 'goat-mainnet' ? 'default' : 'outline'} onClick={() => setX402Network('goat-mainnet')}>
+                      Mainnet
+                    </Button>
+                    <Button type="button" variant={x402Network === 'goat-testnet' ? 'default' : 'outline'} onClick={() => setX402Network('goat-testnet')}>
+                      Testnet
+                    </Button>
+                  </div>
+                  <div className="flex items-center justify-between text-sm text-stone-300">
+                    <span>Wallet</span>
+                    <span className="font-medium text-lime-200">{x402Wallet ? `${x402Wallet.slice(0, 6)}...${x402Wallet.slice(-4)}` : 'MetaMask 未连接'}</span>
+                  </div>
                 </div>
               </div>
               <Button onClick={onX402Demo} className="w-full bg-cyan-400 text-slate-950 hover:bg-cyan-300">
-                模拟 x402 支付成功
+                用 MetaMask 发起 x402 支付
               </Button>
               <ResultBlock state={x402State} />
             </CardContent>
