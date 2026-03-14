@@ -7,6 +7,7 @@ import {
   requestFaucet,
   trackTransaction,
 } from '../../lib/goat';
+import { executeRealX402Payment } from '../../lib/x402';
 
 const demoResponses = {
   balance: {
@@ -164,7 +165,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           return res.status(200).json(demoResponses.agents);
         }
       case 'x402':
-        return res.status(200).json(demoResponses.x402);
+        return res.status(200).json(await executeRealX402Payment(req, payload));
       default:
         return res.status(400).json({ error: 'Unknown intent' });
     }
